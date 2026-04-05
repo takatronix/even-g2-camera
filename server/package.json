@@ -1,0 +1,14 @@
+{
+  "name": "camera-relay-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "sharp": "^0.33.0",
+    "ws": "^8.18.0"
+  }
+}

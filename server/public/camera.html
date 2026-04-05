@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Camera Stream</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #111; color: #eee; font-family: -apple-system, sans-serif; padding: 16px; }
+    h1 { font-size: 18px; margin-bottom: 12px; }
+    video { width: 100%; max-width: 400px; border-radius: 8px; background: #000; }
+    canvas { display: none; }
+    .controls { margin: 12px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button { padding: 10px 20px; border: none; border-radius: 6px; font-size: 15px;
+             background: #2563eb; color: #fff; cursor: pointer; }
+    button:disabled { background: #444; }
+    button.stop { background: #dc2626; }
+    select { padding: 8px; border-radius: 6px; border: 1px solid #333;
+             background: #222; color: #eee; font-size: 14px; }
+    .status { margin: 8px 0; font-size: 13px; color: #888; }
+    .preview-canvas { margin-top: 12px; background: #000; border-radius: 6px;
+                      width: 100%; max-width: 400px; image-rendering: pixelated; }
+  </style>
+</head>
+<body>
+  <h1>Camera Stream</h1>
+
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+
+  <div class="controls">
+    <select id="camera-select">
+      <option value="environment">Back Camera</option>
+      <option value="user">Front Camera</option>
+    </select>
+    <select id="fps-select">
+      <option value="1">1 FPS</option>
+      <option value="2" selected>2 FPS</option>
+      <option value="3">3 FPS</option>
+      <option value="5">5 FPS</option>
+    </select>
+    <button id="start-btn">Start</button>
+    <button id="stop-btn" class="stop" disabled>Stop</button>
+  </div>
+
+  <div class="status" id="status">Ready</div>
+  <canvas id="preview-canvas" class="preview-canvas" width="288" height="144"></canvas>
+
+  <script>
+    const video = document.getElementById('video')
+    const canvas = document.getElementById('canvas')
+    const ctx = canvas.getContext('2d')
+    const startBtn = document.getElementById('start-btn')
+    const stopBtn = document.getElementById('stop-btn')
+    const statusEl = document.getElementById('status')
+    const previewCanvas = document.getElementById('preview-canvas')
+    const previewCtx = previewCanvas.getContext('2d')
+    const cameraSelect = document.getElementById('camera-select')
+    const fpsSelect = document.getElementById('fps-select')
+
+    let ws = null
+    let stream = null
+    let intervalId = null
+    let frameCount = 0
+
+    const SERVER_HOST = location.host
+    const WS_PROTO = location.protocol === 'https:' ? 'wss' : 'ws'
+
+    function setStatus(text) { statusEl.textContent = text }
+
+    async function startCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Camera API not available. Use HTTPS (port 3031).')
+      }
+      if (stream) stream.getTracks().forEach(t => t.stop())
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: cameraSelect.value, width: { ideal: 320 }, height: { ideal: 240 } },
+        audio: false
+      })
+      video.srcObject = stream
+      setStatus('Camera active')
+    }
+
+    function connectWS() {
+      return new Promise((resolve, reject) => {
+        if (ws && ws.readyState === 1) { resolve(); return }
+        ws = new WebSocket(`${WS_PROTO}://${SERVER_HOST}?role=camera`)
+        ws.onopen = () => { setStatus('Connected'); resolve() }
+        ws.onerror = () => { setStatus('WebSocket error'); reject(new Error('WS error')) }
+        ws.onclose = () => { setStatus('Disconnected'); stop() }
+      })
+    }
+
+    function captureFrame() {
+      if (!stream || !ws || ws.readyState !== 1) return
+      const track = stream.getVideoTracks()[0]
+      const s = track.getSettings()
+      canvas.width = s.width || 320
+      canvas.height = s.height || 240
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.5)
+      ws.send(JSON.stringify({ type: 'frame', data: dataUrl }))
+      frameCount++
+      setStatus(`Streaming... (${frameCount} frames)`)
+    }
+
+    async function start() {
+      frameCount = 0
+      try {
+        await startCamera()
+        await connectWS()
+        const fps = parseInt(fpsSelect.value)
+        intervalId = setInterval(captureFrame, 1000 / fps)
+        startBtn.disabled = true
+        stopBtn.disabled = false
+      } catch (err) {
+        setStatus('Failed: ' + err.message)
+      }
+    }
+
+    function stop() {
+      if (intervalId) { clearInterval(intervalId); intervalId = null }
+      if (ws) { ws.close(); ws = null }
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null }
+      video.srcObject = null
+      startBtn.disabled = false
+      stopBtn.disabled = true
+      setStatus('Stopped')
+    }
+
+    startBtn.addEventListener('click', start)
+    stopBtn.addEventListener('click', stop)
+    cameraSelect.addEventListener('change', () => { if (stream) startCamera() })
+
+    // Image preview on this page
+    function connectPreviewWS() {
+      const pws = new WebSocket(`${WS_PROTO}://${SERVER_HOST}?role=viewer`)
+      pws.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data)
+          if (!msg.image) return
+          const { data, width, height } = msg.image
+          const blob = new Blob([new Uint8Array(data)], { type: 'image/png' })
+          const url = URL.createObjectURL(blob)
+          const img = new Image()
+          img.onload = () => {
+            previewCanvas.width = width
+            previewCanvas.height = height
+            previewCtx.drawImage(img, 0, 0)
+            URL.revokeObjectURL(url)
+          }
+          img.src = url
+        } catch {}
+      }
+      pws.onclose = () => setTimeout(connectPreviewWS, 2000)
+    }
+    connectPreviewWS()
+  </script>
+</body>
+</html>
